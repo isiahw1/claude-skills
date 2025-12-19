@@ -1,0 +1,14 @@
+# Google Search Console API Dependencies
+# Install with: uv pip install -r requirements.txt
+
+# Core Google API libraries
+google-api-python-client>=2.100.0
+google-auth>=2.23.0
+google-auth-oauthlib>=1.1.0
+google-auth-httplib2>=0.1.1
+
+# Data processing
+pandas>=2.0.0
+
+# Optional: Wrapper library for simpler queries
+# Install separately: pip install git+https://github.com/joshcarty/google-searchconsole

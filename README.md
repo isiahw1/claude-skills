@@ -16,6 +16,46 @@ ln -s $(pwd)/skills/md-tuner ~/.claude/skills/md-tuner
 
 ## Available Skills
 
+### google-search-console
+
+Query and analyze Google Search Console data for comprehensive SEO insights.
+
+**Use when:** Users want to analyze search performance, find content optimization opportunities, check URL index status, manage sitemaps, or make data-driven content decisions.
+
+**Features:**
+- Search Analytics (clicks, impressions, CTR, position)
+- URL Inspection (index status, mobile usability, rich results)
+- Sitemap management (list, submit, delete, health monitoring)
+- Content optimization opportunity detection
+- Multi-property support
+- Bundled Python scripts for common workflows
+
+**Includes:** 10 Python scripts, 3 reference guides
+
+[View skill →](skills/google-search-console/SKILL.md)
+
+---
+
+### bing-webmaster-tools
+
+Query and analyze Bing Webmaster Tools data for SEO insights. Complements Google Search Console.
+
+**Use when:** Users want to analyze Bing search performance, submit URLs for indexing, manage sitemaps, analyze backlinks, or get crawl statistics.
+
+**Features:**
+- Traffic analysis (clicks, impressions, CTR, position)
+- URL submission for immediate indexing (Bing-exclusive)
+- Backlink analysis (Bing-exclusive)
+- Crawl statistics and error monitoring
+- Sitemap management
+- Bundled Python scripts for common workflows
+
+**Includes:** 11 Python scripts, 3 reference guides
+
+[View skill →](skills/bing-webmaster-tools/SKILL.md)
+
+---
+
 ### md-tuner
 
 Analyze and optimize `CLAUDE.md` or `AGENTS.md` files for maximum effectiveness.
