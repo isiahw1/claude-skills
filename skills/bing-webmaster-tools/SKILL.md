@@ -15,23 +15,23 @@ Query Bing Webmaster Tools API for search performance data, URL submission, site
 - Site URL verified in Bing Webmaster Tools
 
 ### First Query
+
+The scripts call the Bing Webmaster REST API and need only the Python 3.9+ standard library:
+
+```bash
+export BING_WEBMASTER_API_KEY=your_api_key_here  # or put it in .env
+uv run python scripts/auth.py sites
+uv run python scripts/search_analytics.py --site "https://example.com/"
+```
+
+For other API methods, use the client in `scripts/utils.py` (run from `scripts/`):
+
 ```python
-# Using the bing-webmaster-tools package
-import asyncio
-from bing_webmaster_tools import BingWebmasterClient
+from utils import BingClient, load_api_key
 
-async def main():
-    async with BingWebmasterClient(api_key="YOUR_API_KEY") as client:
-        # List all verified sites
-        sites = await client.sites.get_sites()
-        for site in sites:
-            print(site.url)
-
-        # Get traffic data
-        traffic = await client.traffic.get_rank_and_traffic_stats("https://example.com")
-        print(f"Clicks: {traffic.clicks}, Impressions: {traffic.impressions}")
-
-asyncio.run(main())
+client = BingClient(load_api_key())
+rows = client.get("GetQueryStats", siteUrl="https://example.com/")
+# Dates come back as YYYY-MM-DD. Failures raise BingError, which never contains the key.
 ```
 
 ### Authentication Setup
@@ -39,20 +39,19 @@ See [references/setup_guide.md](references/setup_guide.md) for step-by-step API 
 
 ## API Capabilities Overview
 
-This skill provides full access to all Bing Webmaster API endpoints:
+The scripts cover these parts of the Bing Webmaster API:
 
 | API | Capabilities | Scripts |
 |-----|--------------|---------|
-| **Traffic Stats** | Clicks, impressions, CTR, position by date/keyword | `search_analytics.py`, `top_pages.py` |
+| **Traffic Stats** | Daily clicks and impressions; weekly CTR and position by keyword or page | `search_analytics.py`, `top_pages.py` |
 | **URL Submission** | Submit single/batch URLs, check quota | `url_submission.py` |
 | **Sitemaps** | List, submit, delete, monitor status | `sitemaps.py` |
-| **Crawl Stats** | Crawl activity, errors, pages per day | `crawl_stats.py` |
+| **Crawl Stats** | Crawl activity, status codes, crawl issues | `crawl_stats.py` |
 | **Backlinks** | Inbound links, anchor text, linking domains | `backlinks.py` |
-| **Content Blocks** | Blocked resources affecting crawl | `crawl_stats.py` |
 
 ### Unique Bing Features (Not in GSC)
 - **URL Submission** - Submit URLs directly for immediate crawling
-- **Backlink Data** - Full inbound link analysis
+- **Backlink Data** - Inbound links and anchor text
 - **Crawl Statistics** - Detailed crawl activity and errors
 
 ## Core Workflows
@@ -78,6 +77,7 @@ uv run python scripts/url_submission.py \
 **Quota limits:**
 - Daily quota per site (varies by site age/size)
 - Use `quota` command to check remaining submissions
+- `batch` sends 500 URLs per request and stops at the first failed request
 
 ### 2. Search Traffic Analysis
 
@@ -106,15 +106,15 @@ Comprehensive top pages analysis with scoring:
 uv run python scripts/top_pages.py \
     --site "https://example.com" --sort-by performance_score
 
-# Compare to previous period
+# Compare the last 28 days with the 28 before
 uv run python scripts/top_pages.py \
-    --site "https://example.com" --compare-period
+    --site "https://example.com" --days 28 --compare-period
 ```
 
 **Features:**
 - Performance scoring (0-100) based on clicks, impressions, CTR, position
 - Tier categorization (Star Performers, Solid Performers, Developing, Low Traffic)
-- Period-over-period comparison with change tracking
+- Period-over-period change in clicks and impressions
 
 ### 4. Sitemap Management
 
@@ -154,10 +154,11 @@ uv run python scripts/backlinks.py --site "https://example.com" \
 ```
 
 **Data includes:**
-- Source URL and domain
+- Source URL and linking domain
+- Target page
 - Anchor text
-- Link discovery date
-- Follow/nofollow status
+
+Bing may return no links for a site, even when crawl stats show an `InLinks` count.
 
 ### 6. Crawl Statistics (Bing-Specific)
 
@@ -187,7 +188,7 @@ uv run python scripts/analyze_opportunities.py \
 **Identifies:**
 - High impressions, low CTR pages (title/description issues)
 - Ranking positions 11-20 (quick win potential)
-- Declining traffic pages
+- High impression keywords ranking below position 10
 
 ### 8. Comprehensive Report
 
@@ -203,32 +204,34 @@ uv run python scripts/comprehensive_report.py \
 ```
 
 **Report includes:**
-- Traffic summary with trends
+- Traffic summary
 - Top pages and keywords
 - Sitemap health status
 - Crawl statistics
+- Crawl issues
 - Backlink summary
 - Optimization opportunities
 - URL submission quota status
 
+`--output-dir` writes `summary.json` (totals, row counts, errors) and one CSV per section that has data. The exit code is 1 if any request failed.
+
+### Common options
+
+`--site` and `--api-key` work on every script. `--days N` limits the data window (`search_analytics.py` defaults to 30, others to everything Bing returns). Keyword and page data come in weekly buckets.
+
 ## API Endpoints Reference
 
-| Endpoint | Use Case | Rate Limit |
-|----------|----------|------------|
-| GetRankAndTrafficStats | Traffic data (clicks, impressions, CTR) | 10/sec |
-| GetQueryStats | Keyword-level performance | 10/sec |
-| GetPageStats | Page-level performance | 10/sec |
-| SubmitUrl | Submit single URL for indexing | Daily quota |
-| SubmitUrlBatch | Submit multiple URLs | Daily quota |
-| GetUrlSubmissionQuota | Check remaining submissions | 10/sec |
-| GetSites | List verified sites | 10/sec |
-| AddSite | Add new site | 10/sec |
-| GetSitemaps | List sitemaps | 10/sec |
-| SubmitSitemap | Submit new sitemap | 10/sec |
-| DeleteSitemap | Remove sitemap | 10/sec |
-| GetCrawlStats | Crawl activity data | 10/sec |
-| GetLinkCounts | Backlink counts | 10/sec |
-| GetUrlInfo | URL-specific data | 10/sec |
+| Endpoint | Use Case |
+|----------|----------|
+| GetUserSites | List sites |
+| GetRankAndTrafficStats | Daily clicks and impressions |
+| GetQueryStats | Keyword-level performance |
+| GetPageStats | Page-level performance |
+| SubmitUrl / SubmitUrlBatch | Submit URLs for indexing |
+| GetUrlSubmissionQuota | Remaining submissions |
+| GetFeeds / SubmitFeed / RemoveFeed | List, submit, delete sitemaps |
+| GetCrawlStats / GetCrawlIssues | Crawl activity and problems |
+| GetLinkCounts / GetUrlLinks | Backlinks |
 
 See [references/api_endpoints.md](references/api_endpoints.md) for complete API documentation.
 
@@ -291,12 +294,10 @@ uv run python scripts/comprehensive_report.py --site "https://example.com/"
 ## Rate Limits & Best Practices
 
 **Quotas:**
-- 10 API calls per second (default)
 - URL submission has daily quota per site
 - Data typically has 2-3 day delay
 
 **Optimization tips:**
-- Use the `bing-webmaster-tools` package (handles rate limiting automatically)
 - Cache API responses where possible
 - Batch URL submissions when possible
 - Check quota before large submission batches
@@ -317,10 +318,9 @@ BING_SITE_URL=https://your-site.com
 |---------|-----|------|
 | Auth method | OAuth 2.0 / Service Account | API Key (simpler) |
 | URL Inspection | Rich results, mobile, AMP | Limited crawl data |
-| Backlinks | Not available | Full backlink data ✓ |
+| Backlinks | Not in the API | Available in the API |
 | URL Submission | Not available (use IndexNow) | Built-in batch submission ✓ |
 | Data freshness | 2-3 day delay | Similar delay |
-| Rate limits | 200 QPM | 10 QPS |
 
 ## Common Issues
 
@@ -332,6 +332,6 @@ BING_SITE_URL=https://your-site.com
 
 **Empty results**: Data has 2-3 day delay. Query older dates.
 
-**Rate limited**: Package handles this automatically with retry. If using raw API, implement exponential backoff.
+**Rate limited**: The scripts do not retry. Wait and run the command again.
 
 See [references/setup_guide.md](references/setup_guide.md) for troubleshooting guide.

@@ -65,14 +65,7 @@ uv run python scripts/auth.py test --api-key your_api_key_here
 
 ## Step 5: Install Dependencies
 
-```bash
-# Using uv (recommended)
-cd /path/to/bing-webmaster-tools/scripts
-uv pip install -r requirements.txt
-
-# Or using pip
-pip install bing-webmaster-tools python-dotenv pandas
-```
+None. The scripts use only the Python 3.9+ standard library.
 
 ## Step 6: Test Connection
 
@@ -98,9 +91,7 @@ uv run python scripts/auth.py test
 - Allow time for verification to propagate (up to 24 hours)
 
 ### "Rate limit exceeded"
-- API has 10 calls/second default limit
-- The `bing-webmaster-tools` package handles throttling automatically
-- If using raw API, implement exponential backoff
+- The scripts do not retry; wait and run the command again
 
 ### "No data available"
 - Data has 2-3 day delay (not real-time)
@@ -150,4 +141,3 @@ After setup:
 
 - [Bing Webmaster Tools Dashboard](https://www.bing.com/webmasters)
 - [Bing Webmaster API Documentation](https://docs.microsoft.com/en-us/bingwebmaster/)
-- [bing-webmaster-tools Python Package](https://pypi.org/project/bing-webmaster-tools/)

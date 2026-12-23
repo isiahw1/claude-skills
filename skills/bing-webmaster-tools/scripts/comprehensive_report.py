@@ -2,415 +2,235 @@
 """
 Bing Webmaster Tools - Comprehensive SEO Report
 
-Generate an all-in-one SEO report using all available Bing API endpoints.
-
 Usage:
-    # Generate full report
-    uv run --with bing-webmaster-tools,python-dotenv,pandas python comprehensive_report.py \
-        --site "https://example.com"
-
-    # Export to directory
-    uv run python comprehensive_report.py \
-        --site "https://example.com" --output-dir ./bing_report/
+    uv run comprehensive_report.py --site "https://example.com"
+    uv run comprehensive_report.py --site "https://example.com" --output-dir ./bing_report/
 """
 
 import argparse
-import asyncio
 import json
 import sys
-import os
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, Optional
 
-# Add scripts directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
+import backlinks
+import crawl_stats
+import sitemaps
 from utils import (
-    load_api_key, get_site_url, add_common_args, get_settings,
-    calculate_performance_score, categorize_tier,
-    format_number, format_percentage, format_position,
-    truncate_url
+    BingError,
+    aggregate_stats,
+    common_parser,
+    format_number,
+    format_percentage,
+    format_position,
+    get_client,
+    get_quota,
+    get_site_url,
+    low_ctr,
+    parse_args,
+    positive_int,
+    print_json,
+    run,
+    totals_of,
+    truncate_url,
+    within_days,
+    write_csv,
 )
 
+# CSV file per section, with its columns.
+STAT_COLUMNS = ["clicks", "impressions", "ctr", "position", "click_position"]
+EXPORTS = {
+    "traffic": ("traffic.csv", ["Date", "Clicks", "Impressions"]),
+    "pages": ("pages.csv", ["page", *STAT_COLUMNS]),
+    "queries": ("keywords.csv", ["query", *STAT_COLUMNS]),
+    "sitemaps": (
+        "sitemaps.csv",
+        ["Url", "Type", "Status", "Submitted", "LastCrawled", "UrlCount", "FileSize"],
+    ),
+    "crawl_stats": ("crawl_stats.csv", crawl_stats.COLUMNS),
+    "crawl_issues": ("crawl_issues.csv", ["Url", "HttpCode", "IssueNames", "InLinks"]),
+    "linked_pages": ("linked_pages.csv", ["Url", "Count"]),
+}
 
-async def gather_all_data(client, site_url: str) -> Dict[str, Any]:
-    """Gather data from all API endpoints."""
-    data = {
-        'site_url': site_url,
-        'generated_at': datetime.now().isoformat(),
-        'traffic': None,
-        'pages': None,
-        'queries': None,
-        'sitemaps': None,
-        'crawl_stats': None,
-        'backlinks': None,
-        'submission_quota': None
+
+def gather(client, site, days):
+    """Fetch every section. A failed section is None and listed in `errors`."""
+
+    def stats(method, label):
+        rows = within_days(client.get(method, siteUrl=site), days)
+        items = aggregate_stats(rows, label)
+        return sorted(items, key=lambda r: (r["clicks"], r["impressions"]), reverse=True)
+
+    sections = {
+        "traffic": lambda: within_days(client.get("GetRankAndTrafficStats", siteUrl=site), days),
+        "pages": lambda: stats("GetPageStats", "page"),
+        "queries": lambda: stats("GetQueryStats", "query"),
+        "sitemaps": lambda: sitemaps.list_sitemaps(client, site),
+        "crawl_stats": lambda: crawl_stats.get_crawl_stats(client, site, days),
+        "crawl_issues": lambda: crawl_stats.get_crawl_issues(client, site),
+        "linked_pages": lambda: backlinks.get_linked_pages(client, site),
+        "submission_quota": lambda: get_quota(client, site),
     }
-
-    print("\n  📊 Gathering data...")
-
-    # Traffic stats
-    try:
-        print("     - Traffic stats...")
-        data['traffic'] = await client.traffic.get_rank_and_traffic_stats(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Traffic stats: {e}")
-
-    # Page stats
-    try:
-        print("     - Page stats...")
-        data['pages'] = await client.traffic.get_page_stats(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Page stats: {e}")
-
-    # Query stats
-    try:
-        print("     - Query stats...")
-        data['queries'] = await client.traffic.get_query_stats(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Query stats: {e}")
-
-    # Sitemaps (called "feeds" in Bing API)
-    try:
-        print("     - Sitemaps...")
-        data['sitemaps'] = await client.submission.get_feeds(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Sitemaps: {e}")
-
-    # Crawl stats (using crawling service)
-    try:
-        print("     - Crawl stats...")
-        data['crawl_stats'] = await client.crawling.get_crawl_stats(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Crawl stats: {e}")
-
-    # Backlinks
-    try:
-        print("     - Backlinks...")
-        data['backlinks'] = await client.links.get_link_counts(site_url)
-    except AttributeError:
+    data = {
+        "site_url": site,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "days": days,
+        "errors": {},
+    }
+    for name, fetch in sections.items():
         try:
-            data['backlinks'] = await client.traffic.get_link_counts(site_url)
-        except Exception as e:
-            print(f"     ⚠️ Backlinks: {e}")
-    except Exception as e:
-        print(f"     ⚠️ Backlinks: {e}")
-
-    # URL submission quota
-    try:
-        print("     - Submission quota...")
-        data['submission_quota'] = await client.submission.get_url_submission_quota(site_url)
-    except Exception as e:
-        print(f"     ⚠️ Submission quota: {e}")
-
+            data[name] = fetch()
+        except BingError as error:
+            data[name] = None
+            data["errors"][name] = str(error)
+            print(f"⚠️  {name}: {error}", file=sys.stderr)
     return data
 
 
-def print_comprehensive_report(data: Dict[str, Any]):
-    """Print formatted comprehensive report."""
-
-    print(f"\n{'='*70}")
-    print(f"  📊 BING WEBMASTER TOOLS - COMPREHENSIVE SEO REPORT")
-    print(f"{'='*70}")
-    print(f"  Site: {data['site_url']}")
-    print(f"  Generated: {data['generated_at'][:19]}")
-    print(f"{'='*70}")
-
-    # --- Traffic Summary ---
-    print(f"\n📈 TRAFFIC SUMMARY")
-    print("-" * 50)
-
-    traffic = data.get('traffic')
-    if traffic:
-        if isinstance(traffic, list):
-            total_clicks = sum(getattr(t, 'clicks', 0) or 0 for t in traffic)
-            total_impressions = sum(getattr(t, 'impressions', 0) or 0 for t in traffic)
-        else:
-            total_clicks = getattr(traffic, 'clicks', 0) or 0
-            total_impressions = getattr(traffic, 'impressions', 0) or 0
-
-        avg_ctr = total_clicks / total_impressions if total_impressions > 0 else 0
-
-        print(f"  Total Clicks: {format_number(total_clicks)}")
-        print(f"  Total Impressions: {format_number(total_impressions)}")
-        print(f"  Average CTR: {format_percentage(avg_ctr)}")
-    else:
-        print("  No traffic data available.")
-
-    # --- Top Pages ---
-    print(f"\n📄 TOP PAGES")
-    print("-" * 50)
-
-    pages = data.get('pages')
-    if pages and isinstance(pages, list):
-        sorted_pages = sorted(pages, key=lambda x: getattr(x, 'clicks', 0) or 0, reverse=True)[:10]
-
-        for i, page in enumerate(sorted_pages, 1):
-            url = getattr(page, 'page', None) or getattr(page, 'url', 'Unknown')
-            clicks = getattr(page, 'clicks', 0) or 0
-            impressions = getattr(page, 'impressions', 0) or 0
-            ctr = clicks / impressions if impressions > 0 else 0
-
-            print(f"  {i}. {truncate_url(url, 45)}")
-            print(f"     Clicks: {format_number(clicks)} | Impr: {format_number(impressions)} | CTR: {format_percentage(ctr)}")
-    else:
-        print("  No page data available.")
-
-    # --- Top Keywords ---
-    print(f"\n🔑 TOP KEYWORDS")
-    print("-" * 50)
-
-    queries = data.get('queries')
-    if queries and isinstance(queries, list):
-        sorted_queries = sorted(queries, key=lambda x: getattr(x, 'impressions', 0) or 0, reverse=True)[:10]
-
-        for i, query in enumerate(sorted_queries, 1):
-            keyword = getattr(query, 'query', 'Unknown')
-            impressions = getattr(query, 'impressions', 0) or 0
-            clicks = getattr(query, 'clicks', 0) or 0
-            position = getattr(query, 'avg_click_position', 0) or 0
-
-            display_keyword = keyword[:40] + "..." if len(keyword) > 40 else keyword
-            print(f"  {i}. \"{display_keyword}\"")
-            print(f"     Pos: {format_position(position)} | Clicks: {format_number(clicks)} | Impr: {format_number(impressions)}")
-    else:
-        print("  No keyword data available.")
-
-    # --- Sitemap Health ---
-    print(f"\n🗺️ SITEMAP HEALTH")
-    print("-" * 50)
-
-    sitemaps = data.get('sitemaps')
-    if sitemaps:
-        sitemap_list = sitemaps if isinstance(sitemaps, list) else [sitemaps]
-        total_urls = 0
-        healthy = 0
-        with_errors = 0
-
-        for sm in sitemap_list:
-            url_count = getattr(sm, 'submitted_count', 0) or getattr(sm, 'url_count', 0) or 0
-            total_urls += url_count
-            errors = getattr(sm, 'errors', 0) or 0
-            if errors > 0:
-                with_errors += 1
-            else:
-                healthy += 1
-
-        print(f"  Total Sitemaps: {len(sitemap_list)}")
-        print(f"  Total URLs: {format_number(total_urls)}")
-        print(f"  Healthy: {healthy} | With Errors: {with_errors}")
-    else:
-        print("  No sitemap data available.")
-
-    # --- Crawl Statistics ---
-    print(f"\n🕷️ CRAWL STATISTICS")
-    print("-" * 50)
-
-    crawl = data.get('crawl_stats')
-    if crawl:
-        if isinstance(crawl, list):
-            total_crawled = sum(getattr(c, 'pages_crawled', 0) or 0 for c in crawl)
-            total_errors = sum(getattr(c, 'crawl_errors', 0) or 0 for c in crawl)
-            print(f"  Pages Crawled: {format_number(total_crawled)}")
-            print(f"  Crawl Errors: {format_number(total_errors)}")
-        else:
-            for attr in ['pages_crawled', 'crawl_errors', 'avg_download_time']:
-                value = getattr(crawl, attr, None)
-                if value is not None:
-                    label = attr.replace('_', ' ').title()
-                    print(f"  {label}: {format_number(int(value))}")
-    else:
-        print("  No crawl data available.")
-
-    # --- Backlinks ---
-    print(f"\n🔗 BACKLINKS")
-    print("-" * 50)
-
-    backlinks = data.get('backlinks')
-    if backlinks:
-        for attr in ['all_inbound_count', 'index_inbound_count', 'linking_domains', 'total_links']:
-            value = getattr(backlinks, attr, None)
-            if value is not None:
-                label = attr.replace('_', ' ').title()
-                print(f"  {label}: {format_number(int(value))}")
-    else:
-        print("  No backlink data available.")
-
-    # --- URL Submission Quota ---
-    print(f"\n📤 URL SUBMISSION QUOTA")
-    print("-" * 50)
-
-    quota = data.get('submission_quota')
-    if quota:
-        daily = getattr(quota, 'daily_quota', 0) or 0
-        used = getattr(quota, 'daily_used', 0) or 0
-        remaining = daily - used
-
-        print(f"  Daily Quota: {format_number(daily)}")
-        print(f"  Used Today: {format_number(used)}")
-        print(f"  Remaining: {format_number(remaining)}")
-
-        if daily > 0:
-            usage_pct = (used / daily) * 100
-            bar_filled = int(usage_pct / 5)
-            bar = "█" * bar_filled + "░" * (20 - bar_filled)
-            print(f"  Usage: [{bar}] {usage_pct:.1f}%")
-    else:
-        print("  No quota data available.")
-
-    # --- Summary & Recommendations ---
-    print(f"\n{'='*70}")
-    print(f"  💡 KEY INSIGHTS & RECOMMENDATIONS")
-    print(f"{'='*70}")
-
-    recommendations = []
-
-    # Check for low CTR pages
+def recommendations(data):
+    found = []
+    pages = low_ctr(data["pages"] or [])
     if pages:
-        low_ctr_pages = [p for p in pages
-                        if (getattr(p, 'impressions', 0) or 0) > 100
-                        and ((getattr(p, 'clicks', 0) or 0) / max(getattr(p, 'impressions', 0) or 1, 1)) < 0.02]
-        if low_ctr_pages:
-            recommendations.append(f"📝 {len(low_ctr_pages)} pages have low CTR - consider improving titles/descriptions")
-
-    # Check sitemap health
-    if sitemaps:
-        sitemap_list = sitemaps if isinstance(sitemaps, list) else [sitemaps]
-        errored = sum(1 for sm in sitemap_list if (getattr(sm, 'errors', 0) or 0) > 0)
-        if errored > 0:
-            recommendations.append(f"🗺️ {errored} sitemap(s) have errors - review in Bing Webmaster Tools")
-
-    # Check submission quota
-    if quota:
-        remaining = (getattr(quota, 'daily_quota', 0) or 0) - (getattr(quota, 'daily_used', 0) or 0)
-        if remaining > 0:
-            recommendations.append(f"📤 {format_number(remaining)} URL submissions available today")
-
-    if recommendations:
-        for rec in recommendations:
-            print(f"  {rec}")
-    else:
-        print("  ✅ No immediate action items identified.")
-
-    print(f"\n{'='*70}")
+        found.append(f"📝 {len(pages)} pages have low CTR - improve titles/descriptions")
+    broken = [s for s in data["sitemaps"] or [] if s.get("Status") != "Success"]
+    if broken:
+        found.append(f"🗺️ {len(broken)} sitemap(s) are not in Success state")
+    if data["sitemaps"] == []:
+        found.append("🗺️ No sitemap submitted")
+    if data["crawl_issues"]:
+        found.append(f"🕷️ {len(data['crawl_issues'])} URLs have crawl issues")
+    return found
 
 
-async def export_report(data: Dict[str, Any], output_dir: str):
-    """Export report data to directory."""
-    try:
-        import pandas as pd
-
-        output_path = Path(output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
-
-        # Summary JSON
-        summary = {
-            'site_url': data['site_url'],
-            'generated_at': data['generated_at'],
-            'has_traffic': data['traffic'] is not None,
-            'has_pages': data['pages'] is not None,
-            'has_queries': data['queries'] is not None,
-            'has_sitemaps': data['sitemaps'] is not None,
-            'has_crawl_stats': data['crawl_stats'] is not None,
-            'has_backlinks': data['backlinks'] is not None
-        }
-
-        with open(output_path / 'summary.json', 'w') as f:
-            json.dump(summary, f, indent=2, default=str)
-
-        # Pages CSV
-        if data['pages']:
-            pages_data = []
-            for p in data['pages']:
-                row = {}
-                for attr in dir(p):
-                    if not attr.startswith('_'):
-                        value = getattr(p, attr)
-                        if not callable(value):
-                            row[attr] = value
-                pages_data.append(row)
-            pd.DataFrame(pages_data).to_csv(output_path / 'pages.csv', index=False)
-
-        # Keywords CSV
-        if data['queries']:
-            queries_data = []
-            for q in data['queries']:
-                row = {}
-                for attr in dir(q):
-                    if not attr.startswith('_'):
-                        value = getattr(q, attr)
-                        if not callable(value):
-                            row[attr] = value
-                queries_data.append(row)
-            pd.DataFrame(queries_data).to_csv(output_path / 'keywords.csv', index=False)
-
-        print(f"\n✅ Report exported to {output_dir}/")
-        print(f"   - summary.json")
-        if data['pages']:
-            print(f"   - pages.csv ({len(data['pages'])} rows)")
-        if data['queries']:
-            print(f"   - keywords.csv ({len(data['queries'])} rows)")
-
-    except ImportError:
-        print("\n❌ pandas required for CSV export.")
-    except Exception as e:
-        print(f"\n❌ Error exporting: {e}")
+def summarize(data):
+    """Totals and row counts for summary.json."""
+    summary = {k: data[k] for k in ("site_url", "generated_at", "days", "errors")}
+    summary["rows"] = {name: None if data[name] is None else len(data[name]) for name in EXPORTS}
+    summary["traffic_totals"] = None if data["traffic"] is None else totals_of(data["traffic"])
+    summary["crawl_totals"] = (
+        None if data["crawl_stats"] is None else crawl_stats.summarize(data["crawl_stats"])
+    )
+    summary["submission_quota_remaining"] = data["submission_quota"]
+    summary["recommendations"] = recommendations(data)
+    return summary
 
 
-async def main_async(args):
-    """Main async function."""
-    from bing_webmaster_tools import BingWebmasterClient
-
-    settings = get_settings(args.api_key)
-    site_url = get_site_url(args.site)
-
-    if not site_url:
-        print("❌ Site URL required. Use --site or set BING_SITE_URL env var.")
-        return
-
-    print(f"\n🔍 Bing Comprehensive SEO Report - {site_url}")
-
-    async with BingWebmasterClient(settings) as client:
-        data = await gather_all_data(client, site_url)
-
-        if args.output_dir:
-            await export_report(data, args.output_dir)
-        elif args.json:
-            # Convert to serializable format
-            output = {}
-            for key, value in data.items():
-                if value is None:
-                    output[key] = None
-                elif isinstance(value, list):
-                    output[key] = [v.__dict__ if hasattr(v, '__dict__') else str(v) for v in value]
-                elif hasattr(value, '__dict__'):
-                    output[key] = value.__dict__
-                else:
-                    output[key] = str(value)
-            print(json.dumps(output, indent=2, default=str))
+def export_report(data, output_dir):
+    """One CSV per section that has rows, plus summary.json."""
+    path = Path(output_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "summary.json").write_text(
+        json.dumps(summarize(data), indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"Wrote {path / 'summary.json'}")
+    for name, (filename, columns) in EXPORTS.items():
+        if data[name]:
+            write_csv(data[name], path / filename, columns)
         else:
-            print_comprehensive_report(data)
+            # Do not leave an earlier run's file looking like today's data.
+            (path / filename).unlink(missing_ok=True)
+            reason = "failed" if data[name] is None else "has no data"
+            print(f"Skipped {filename}: {name} {reason}")
+
+
+def heading(title):
+    print(f"\n{title}")
+    print("-" * 50)
+
+
+def print_report(data):
+    days = data["days"]
+    print("\n" + "=" * 70)
+    print("  📊 BING WEBMASTER TOOLS - COMPREHENSIVE SEO REPORT")
+    print("=" * 70)
+    print(f"  Site: {data['site_url']}")
+    print(f"  Generated: {data['generated_at']}")
+    print(f"  Period: {f'last {days} days' if days else 'all available data'}")
+
+    def section(name, title, show):
+        heading(title)
+        if data[name] is None:
+            print("  Request failed.")
+        elif not data[name]:
+            print("  No data.")
+        else:
+            show(data[name])
+
+    def show_traffic(rows):
+        totals = totals_of(rows)
+        print(f"  Total Clicks: {format_number(totals['clicks'])}")
+        print(f"  Total Impressions: {format_number(totals['impressions'])}")
+        print(f"  Average CTR: {format_percentage(totals['ctr'])}")
+
+    def show_stats(label):
+        def show(rows):
+            for number, row in enumerate(rows[:10], 1):
+                name = row[label]
+                if label == "page":
+                    name = truncate_url(name, 60)
+                print(f"  {number}. {name}")
+                print(
+                    f"     Pos: {format_position(row['position'])} | "
+                    f"Clicks: {format_number(row['clicks'])} | "
+                    f"Impr: {format_number(row['impressions'])}"
+                )
+
+        return show
+
+    def show_sitemaps(rows):
+        health = sitemaps.check_health(rows)
+        print(f"  Total Sitemaps: {health['total_sitemaps']}")
+        print(f"  Total URLs: {format_number(health['total_urls'])}")
+        print(f"  Healthy: {health['healthy']} | Needs Attention: {health['needs_attention']}")
+
+    def show_crawl(rows):
+        totals = crawl_stats.summarize(rows)
+        for name in ("CrawledPages", "CrawlErrors", "Code4xx", "Code5xx", "InIndex", "InLinks"):
+            print(f"  {name}: {format_number(totals[name])}")
+
+    def show_issues(rows):
+        print(f"  URLs with issues: {format_number(len(rows))}")
+
+    def show_links(rows):
+        print(f"  Linked pages: {format_number(len(rows))}")
+        print(f"  Inbound links: {format_number(sum(r['Count'] for r in rows))}")
+
+    def show_quota(quota):
+        print(f"  Remaining today: {format_number(quota['DailyQuota'])}")
+        print(f"  Remaining this month: {format_number(quota['MonthlyQuota'])}")
+
+    section("traffic", "📈 TRAFFIC SUMMARY", show_traffic)
+    section("pages", "📄 TOP PAGES", show_stats("page"))
+    section("queries", "🔑 TOP KEYWORDS", show_stats("query"))
+    section("sitemaps", "🗺️ SITEMAPS", show_sitemaps)
+    section("crawl_stats", "🕷️ CRAWL STATISTICS", show_crawl)
+    section("crawl_issues", "⚠️ CRAWL ISSUES", show_issues)
+    section("linked_pages", "🔗 BACKLINKS", show_links)
+    section("submission_quota", "📤 URL SUBMISSION QUOTA", show_quota)
+
+    heading("💡 KEY INSIGHTS & RECOMMENDATIONS")
+    for item in recommendations(data) or ["No immediate action items identified."]:
+        print(f"  {item}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Bing Webmaster Tools - Comprehensive SEO Report'
+        description="Bing Webmaster Tools - Comprehensive SEO Report", parents=[common_parser()]
     )
-    add_common_args(parser)
+    parser.add_argument("--days", type=positive_int, help="Days back (default: all available)")
+    parser.add_argument("--output-dir", "-o", help="Export report to a directory")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    args = parse_args(parser)
 
-    parser.add_argument(
-        '--output-dir', '-o',
-        help='Export report to directory'
-    )
-    parser.add_argument(
-        '--json', action='store_true',
-        help='Output raw JSON data'
-    )
-
-    args = parser.parse_args()
-    asyncio.run(main_async(args))
+    data = gather(get_client(args), get_site_url(args), args.days)
+    if args.output_dir:
+        export_report(data, args.output_dir)
+    elif args.json:
+        print_json(data)
+    else:
+        print_report(data)
+    return 1 if data["errors"] else 0
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

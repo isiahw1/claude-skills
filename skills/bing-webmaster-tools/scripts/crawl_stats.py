@@ -2,307 +2,185 @@
 """
 Bing Webmaster Tools - Crawl Statistics
 
-Monitor Bingbot crawling activity, errors, and performance.
-This is a Bing-specific feature not available in Google Search Console.
+Bingbot crawl activity and crawl issues.
 
 Usage:
-    # Get crawl stats overview
-    uv run --with bing-webmaster-tools,python-dotenv python crawl_stats.py \
-        --site "https://example.com"
-
-    # Get crawl errors
-    uv run python crawl_stats.py \
-        --site "https://example.com" errors
-
-    # Get daily crawl activity
-    uv run python crawl_stats.py \
-        --site "https://example.com" daily
-
-    # Export to CSV
-    uv run python crawl_stats.py \
-        --site "https://example.com" --output crawl_stats.csv
+    uv run crawl_stats.py --site "https://example.com"
+    uv run crawl_stats.py --site "https://example.com" errors
+    uv run crawl_stats.py --site "https://example.com" daily
+    uv run crawl_stats.py --site "https://example.com" --output crawl_stats.csv
 """
 
 import argparse
-import asyncio
-import json
-import sys
-import os
-from typing import List, Dict, Optional
-
-# Add scripts directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from collections import Counter
 
 from utils import (
-    load_api_key, get_site_url, add_common_args,
-    format_number, print_table
+    common_parser,
+    format_number,
+    get_client,
+    get_site_url,
+    parse_args,
+    positive_int,
+    print_json,
+    print_table,
+    run,
+    truncate_url,
+    within_days,
+    write_csv,
 )
 
-
-async def get_crawl_stats(client, site_url: str):
-    """Get crawl statistics."""
-    try:
-        stats = await client.crawl.get_crawl_stats(site_url)
-        return stats
-    except AttributeError:
-        # Try alternative method names
-        try:
-            stats = await client.traffic.get_crawl_stats(site_url)
-            return stats
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"Error getting crawl stats: {e}")
-    return None
-
-
-async def get_crawl_errors(client, site_url: str):
-    """Get crawl errors."""
-    try:
-        # Try different possible method names
-        errors = await client.crawl.get_crawl_issues(site_url)
-        return errors
-    except AttributeError:
-        try:
-            errors = await client.url_info.get_url_info(site_url)
-            return errors
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"Error getting crawl errors: {e}")
-    return None
+# Bit flags in the `Issues` field of GetCrawlIssues.
+ISSUE_FLAGS = {
+    1: "301 redirect",
+    2: "302 redirect",
+    4: "4xx error",
+    8: "5xx error",
+    16: "Blocked by robots.txt",
+    32: "Contains malware",
+    64: "Important URL blocked by robots.txt",
+    128: "DNS error",
+    256: "Timeout",
+}
+SUMMED = [
+    "CrawledPages",
+    "CrawlErrors",
+    "Code2xx",
+    "Code301",
+    "Code302",
+    "Code4xx",
+    "Code5xx",
+    "AllOtherCodes",
+    "BlockedByRobotsTxt",
+    "ConnectionTimeout",
+    "DnsFailures",
+    "ContainsMalware",
+]
+LATEST = ["InIndex", "InLinks"]  # running totals, not daily counts
+COLUMNS = ["Date", *SUMMED, *LATEST]
 
 
-def print_crawl_overview(stats):
-    """Print crawl statistics overview."""
-    if not stats:
-        print("\n  No crawl data available.")
-        print("  Note: Crawl stats may take time to populate for new sites.")
+def get_crawl_stats(client, site, days=None):
+    rows = within_days(client.get("GetCrawlStats", siteUrl=site), days)
+    return sorted(rows, key=lambda r: r.get("Date") or "")
+
+
+def summarize(rows):
+    summary = {name: sum(r.get(name) or 0 for r in rows) for name in SUMMED}
+    summary.update({name: rows[-1].get(name, 0) if rows else 0 for name in LATEST})
+    summary["days"] = len(rows)
+    return summary
+
+
+def get_crawl_issues(client, site):
+    issues = client.get("GetCrawlIssues", siteUrl=site)
+    for item in issues:
+        flags = item.get("Issues") or 0
+        item["IssueNames"] = [name for bit, name in ISSUE_FLAGS.items() if flags & bit]
+    return issues
+
+
+def print_overview(rows):
+    if not rows:
+        print("\n  No crawl data in this period.")
         return
-
-    print(f"\n  🕷️  Crawl Overview")
-    print(f"  " + "-" * 40)
-
-    # Handle both list and single object responses
-    if isinstance(stats, list):
-        total_crawled = sum(getattr(s, 'pages_crawled', 0) or 0 for s in stats)
-        total_errors = sum(getattr(s, 'crawl_errors', 0) or 0 for s in stats)
-        data_points = len(stats)
-
-        print(f"     Total Pages Crawled: {format_number(total_crawled)}")
-        print(f"     Total Crawl Errors: {format_number(total_errors)}")
-        print(f"     Data Points: {data_points}")
-
-        if data_points > 0:
-            avg_crawled = total_crawled / data_points
-            print(f"     Avg Pages/Day: {format_number(int(avg_crawled))}")
-    else:
-        # Single stats object
-        for attr in ['pages_crawled', 'crawl_errors', 'avg_download_time',
-                     'total_pages', 'blocked_pages', 'other_codes']:
-            value = getattr(stats, attr, None)
-            if value is not None:
-                label = attr.replace('_', ' ').title()
-                if 'time' in attr.lower():
-                    print(f"     {label}: {value}ms")
-                else:
-                    print(f"     {label}: {format_number(value)}")
+    summary = summarize(rows)
+    print(f"\n  🕷️  Crawl Overview ({rows[0]['Date']} to {rows[-1]['Date']})")
+    print("  " + "-" * 40)
+    for name, value in summary.items():
+        if name == "days":
+            continue
+        note = " (latest)" if name in LATEST else ""
+        print(f"     {name}{note}: {format_number(value)}")
+    if summary["days"]:
+        average = summary["CrawledPages"] // summary["days"]
+        print(f"     Avg Pages/Day: {format_number(average)}")
 
 
-def print_crawl_errors(errors):
-    """Print crawl errors table."""
-    if not errors:
-        print("\n  ✅ No crawl errors found!")
+def print_daily(rows, limit=14):
+    if not rows:
+        print("\n  No daily crawl data in this period.")
         return
-
-    print(f"\n  ❌ Crawl Errors")
-    print(f"  " + "-" * 40)
-
-    if isinstance(errors, list):
-        # Group by error type
-        error_counts = {}
-        for e in errors:
-            error_type = getattr(e, 'error_type', None) or getattr(e, 'http_code', 'Unknown')
-            error_counts[error_type] = error_counts.get(error_type, 0) + 1
-
-        headers = ["Error Type", "Count"]
-        rows = [[str(k), format_number(v)] for k, v in sorted(error_counts.items(), key=lambda x: x[1], reverse=True)]
-        print_table(headers, rows, ['l', 'r'])
-
-        # Show sample URLs for top errors
-        print(f"\n  📄 Sample Error URLs:")
-        shown = 0
-        for e in errors[:10]:
-            url = getattr(e, 'url', None)
-            error_type = getattr(e, 'error_type', None) or getattr(e, 'http_code', 'Unknown')
-            if url:
-                print(f"     [{error_type}] {url[:60]}...")
-                shown += 1
-        if len(errors) > shown:
-            print(f"     ... and {len(errors) - shown} more")
-    else:
-        print(f"     Error data: {errors}")
+    print("\n  📅 Daily Crawl Activity")
+    print("  " + "-" * 40)
+    print_table(
+        ["Date", "Crawled", "Errors", "2xx", "4xx", "5xx", "In Index"],
+        [
+            [r["Date"]]
+            + [
+                format_number(r.get(name) or 0)
+                for name in (
+                    "CrawledPages",
+                    "CrawlErrors",
+                    "Code2xx",
+                    "Code4xx",
+                    "Code5xx",
+                    "InIndex",
+                )
+            ]
+            for r in reversed(rows[-limit:])
+        ],
+    )
 
 
-def print_daily_crawl(stats):
-    """Print daily crawl activity."""
-    if not stats or not isinstance(stats, list):
-        print("\n  No daily crawl data available.")
+def print_issues(issues):
+    if not issues:
+        print("\n  ✅ Bing reports no crawl issues.")
         return
-
-    print(f"\n  📅 Daily Crawl Activity")
-    print(f"  " + "-" * 40)
-
-    headers = ["Date", "Pages Crawled", "Errors", "Avg Time (ms)"]
-    rows = []
-
-    for s in sorted(stats, key=lambda x: getattr(x, 'date', ''), reverse=True)[:14]:
-        date = getattr(s, 'date', 'N/A')
-        crawled = getattr(s, 'pages_crawled', 0) or 0
-        errors = getattr(s, 'crawl_errors', 0) or 0
-        avg_time = getattr(s, 'avg_download_time', 0) or 0
-
-        if isinstance(date, str) and len(date) > 10:
-            date = date[:10]
-
-        rows.append([
-            date,
-            format_number(crawled),
-            format_number(errors),
-            format_number(int(avg_time))
-        ])
-
-    print_table(headers, rows, ['l', 'r', 'r', 'r'])
-
-
-async def export_to_csv(stats, output_path: str):
-    """Export crawl stats to CSV."""
-    try:
-        import pandas as pd
-
-        if not stats:
-            print("No data to export.")
-            return
-
-        if isinstance(stats, list):
-            data = []
-            for s in stats:
-                row = {}
-                for attr in dir(s):
-                    if not attr.startswith('_'):
-                        value = getattr(s, attr)
-                        if not callable(value):
-                            row[attr] = value
-                data.append(row)
-            df = pd.DataFrame(data)
-        else:
-            df = pd.DataFrame([stats.__dict__ if hasattr(stats, '__dict__') else {'data': str(stats)}])
-
-        df.to_csv(output_path, index=False)
-        print(f"\n✅ Data exported to {output_path}")
-        print(f"   Rows: {len(df)}")
-
-    except ImportError:
-        print("\n❌ pandas required for CSV export.")
-    except Exception as e:
-        print(f"\n❌ Error exporting: {e}")
-
-
-async def main_async(args):
-    """Main async function."""
-    from bing_webmaster_tools import BingWebmasterClient
-
-    api_key = load_api_key(args.api_key)
-    site_url = get_site_url(args.site)
-
-    if not site_url:
-        print("❌ Site URL required. Use --site or set BING_SITE_URL env var.")
-        return
-
-    print(f"\n🕷️  Bing Crawl Statistics - {site_url}")
-    print("=" * 60)
-
-    async with BingWebmasterClient(api_key=api_key) as client:
-
-        if args.command == 'errors':
-            errors = await get_crawl_errors(client, site_url)
-
-            if args.json and errors:
-                data = [e.__dict__ if hasattr(e, '__dict__') else str(e)
-                        for e in (errors if isinstance(errors, list) else [errors])]
-                print(json.dumps(data, indent=2, default=str))
-            else:
-                print_crawl_errors(errors)
-
-        elif args.command == 'daily':
-            stats = await get_crawl_stats(client, site_url)
-
-            if args.output:
-                await export_to_csv(stats, args.output)
-            elif args.json and stats:
-                data = [s.__dict__ if hasattr(s, '__dict__') else str(s)
-                        for s in (stats if isinstance(stats, list) else [stats])]
-                print(json.dumps(data, indent=2, default=str))
-            else:
-                print_daily_crawl(stats)
-
-        else:
-            # Default: overview
-            stats = await get_crawl_stats(client, site_url)
-
-            if args.output:
-                await export_to_csv(stats, args.output)
-            elif args.json and stats:
-                data = [s.__dict__ if hasattr(s, '__dict__') else str(s)
-                        for s in (stats if isinstance(stats, list) else [stats])]
-                print(json.dumps(data, indent=2, default=str))
-            else:
-                print_crawl_overview(stats)
-
-                # Also show daily if available
-                if isinstance(stats, list) and len(stats) > 1:
-                    print_daily_crawl(stats)
-
-                # Tips
-                if not args.no_tips:
-                    print(f"\n  💡 Tips:")
-                    print(f"     - Use 'errors' command to see crawl issues")
-                    print(f"     - Use 'daily' command for day-by-day breakdown")
-                    print(f"     - Check blocked resources in Bing Webmaster dashboard")
+    print(f"\n  ❌ Crawl Issues ({len(issues)} URLs)")
+    print("  " + "-" * 40)
+    counts = Counter(name for item in issues for name in item["IssueNames"] or ["Other"])
+    print_table(["Issue", "URLs"], [[k, format_number(v)] for k, v in counts.most_common()])
+    print("\n  📄 Sample URLs:")
+    for item in issues[:10]:
+        print(f"     [{item.get('HttpCode')}] {truncate_url(item['Url'], 70)}")
+    if len(issues) > 10:
+        print(f"     ... and {len(issues) - 10} more")
 
 
 def main():
+    common = common_parser()
+    common.add_argument("--days", type=positive_int, help="Days back (default: all available)")
+    common.add_argument("--output", "-o", help="Export to CSV file")
+    common.add_argument("--json", action="store_true", help="Output JSON")
+    common.add_argument("--no-tips", action="store_true", help="Hide tips")
+
     parser = argparse.ArgumentParser(
-        description='Bing Webmaster Tools - Crawl Statistics'
+        description="Bing Webmaster Tools - Crawl Statistics", parents=[common]
     )
-    add_common_args(parser)
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("errors", help="Show crawl issues", parents=[common])
+    subparsers.add_parser("daily", help="Show daily crawl activity", parents=[common])
+    args = parse_args(parser, days=None, output=None, json=False, no_tips=False)
+    site = get_site_url(args)
+    client = get_client(args)
 
-    subparsers = parser.add_subparsers(dest='command', help='Commands')
+    if args.command == "errors":
+        rows = get_crawl_issues(client, site)
+        columns = ["Url", "HttpCode", "Issues", "IssueNames", "InLinks"]
+    else:
+        rows = get_crawl_stats(client, site, args.days)
+        columns = COLUMNS
 
-    # Errors command
-    errors_parser = subparsers.add_parser('errors', help='Show crawl errors')
-    errors_parser.add_argument('--json', action='store_true', help='Output as JSON')
+    if args.output:
+        write_csv(rows, args.output, columns)
+        return
+    if args.json:
+        print_json(rows)
+        return
 
-    # Daily command
-    daily_parser = subparsers.add_parser('daily', help='Show daily crawl activity')
-    daily_parser.add_argument('--json', action='store_true', help='Output as JSON')
-
-    parser.add_argument(
-        '--output', '-o',
-        help='Export to CSV file'
-    )
-    parser.add_argument(
-        '--json', action='store_true',
-        help='Output raw JSON data'
-    )
-    parser.add_argument(
-        '--no-tips', action='store_true',
-        help='Hide tips'
-    )
-
-    args = parser.parse_args()
-    asyncio.run(main_async(args))
+    print(f"\n🕷️  Bing Crawl Statistics - {site}")
+    print("=" * 60)
+    if args.command == "errors":
+        print_issues(rows)
+    elif args.command == "daily":
+        print_daily(rows)
+    else:
+        print_overview(rows)
+        if len(rows) > 1:
+            print_daily(rows)
+        if not args.no_tips:
+            print("\n  💡 Use 'errors' for crawl issues, 'daily' for the day-by-day table.")
 
 
 if __name__ == "__main__":
-    main()
+    run(main)
