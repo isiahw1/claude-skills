@@ -1,178 +1,261 @@
 """
-Shared utilities for Bing Webmaster Tools scripts.
+Shared utilities for Bing Webmaster Tools scripts, including the REST client.
+
+Standard library only. The API key travels in the query string, so no URL may
+ever reach an error message, a log line or a traceback.
 """
 
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
 import os
-from datetime import datetime, timedelta
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+
+BASE_URL = "https://ssl.bing.com/webmaster/api.svc/json/"
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+BATCH_SIZE = 500  # SubmitUrlBatch limit per request
 
 
-def load_api_key(api_key: str = None) -> str:
-    """
-    Load API key from argument, environment, or .env file.
-
-    Priority:
-    1. Explicit api_key argument
-    2. BING_WEBMASTER_API_KEY environment variable
-    3. .env file in skill directory
-
-    Returns:
-        API key string
-
-    Raises:
-        ValueError: If no API key found
-    """
-    # 1. Check explicit argument
-    if api_key:
-        return api_key
-
-    # 2. Check environment variable
-    env_key = os.environ.get('BING_WEBMASTER_API_KEY')
-    if env_key:
-        return env_key
-
-    # 3. Try loading from .env file
-    try:
-        from dotenv import load_dotenv
-
-        # Look for .env in skill directory (parent of scripts)
-        skill_dir = Path(__file__).parent.parent
-        env_file = skill_dir / '.env'
-
-        if env_file.exists():
-            load_dotenv(env_file)
-            env_key = os.environ.get('BING_WEBMASTER_API_KEY')
-            if env_key:
-                return env_key
-    except ImportError:
-        pass
-
-    raise ValueError(
-        "No API key found. Provide --api-key argument, "
-        "set BING_WEBMASTER_API_KEY environment variable, "
-        "or create .env file with BING_WEBMASTER_API_KEY=your_key"
-    )
+class BingError(Exception):
+    """A failure that is safe to print: it never contains the request URL or key."""
 
 
-def get_site_url(site_url: str = None) -> Optional[str]:
-    """
-    Get site URL from argument, environment, or .env file.
+class BingClient:
+    """Minimal client for the Bing Webmaster JSON API."""
 
-    Returns:
-        Site URL string or None if not found
-    """
-    if site_url:
-        return site_url
+    def __init__(self, api_key: str, timeout: int = 60):
+        self._key = api_key
+        self._timeout = timeout
 
-    site = os.environ.get('BING_SITE_URL')
-    if site:
-        return site
+    def get(self, method: str, **params):
+        return self._request(method, params, None)
 
-    try:
-        from dotenv import load_dotenv
+    def post(self, method: str, **body):
+        return self._request(method, {}, body)
 
-        skill_dir = Path(__file__).parent.parent
-        env_file = skill_dir / '.env'
-        if env_file.exists():
-            load_dotenv(env_file)
-            return os.environ.get('BING_SITE_URL')
-    except ImportError:
-        pass
+    def _redact(self, text: str) -> str:
+        return text.replace(self._key, "***")
 
+    def _request(self, method: str, params: dict, body: dict | None):
+        query = urllib.parse.urlencode({"apikey": self._key, **params})
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Content-Type": "application/json; charset=utf-8"} if data else {}
+        # `from None` everywhere: the chained exception may carry the URL.
+        try:
+            request = urllib.request.Request(
+                f"{BASE_URL}{method}?{query}", data=data, headers=headers
+            )
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                return clean(json.load(response)["d"])
+        except urllib.error.HTTPError as error:
+            detail = self._redact(error.read().decode(errors="replace"))[:200]
+            raise BingError(f"{method}: HTTP {error.code} {detail}") from None
+        except Exception as error:
+            raise BingError(f"{method}: {type(error).__name__}") from None
+
+
+def clean(value):
+    """Drop `__type` tags and turn `/Date(ms)/` strings into ISO dates."""
+    if isinstance(value, list):
+        return [clean(item) for item in value]
+    if isinstance(value, dict):
+        return {k: clean(v) for k, v in value.items() if k != "__type"}
+    if isinstance(value, str):
+        match = re.match(r"/Date\((-?\d+)([+-]\d{4})?\)/$", value)
+        if match:
+            millis = int(match[1])
+            if millis <= 0:
+                return None  # "never" (e.g. a sitemap not yet crawled)
+            offset = match[2] or "+0000"
+            sign = 1 if offset[0] == "+" else -1
+            tz = timezone(sign * timedelta(hours=int(offset[1:3]), minutes=int(offset[3:])))
+            return datetime.fromtimestamp(millis / 1000, tz).date().isoformat()
+    return value
+
+
+def _setting(name: str) -> str | None:
+    """Read a setting from the environment, then from the skill's .env file."""
+    if os.environ.get(name):
+        return os.environ[name]
+    if not ENV_FILE.exists():
+        return None
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key.strip() == name:
+            value = value.strip()
+            if value[:1] in ("'", '"'):
+                return value[1:].partition(value[0])[0] or None
+            return value.partition(" #")[0].strip() or None
     return None
 
 
-def add_common_args(parser):
-    """Add common arguments to an argparse parser."""
-    parser.add_argument(
-        '--site',
-        help='Site URL (e.g., https://example.com). '
-             'Can also be set via BING_SITE_URL env var.'
-    )
-    parser.add_argument(
-        '--api-key',
-        help='API key (or set BING_WEBMASTER_API_KEY env var)'
-    )
+def load_api_key(api_key: str | None = None) -> str:
+    """Key from the argument, BING_WEBMASTER_API_KEY, or the skill's .env file."""
+    key = api_key or _setting("BING_WEBMASTER_API_KEY")
+    if not key:
+        raise BingError(
+            "No API key found. Provide --api-key, set BING_WEBMASTER_API_KEY, "
+            "or create a .env file with BING_WEBMASTER_API_KEY=your_key"
+        )
+    return key
+
+
+def get_client(args) -> BingClient:
+    return BingClient(load_api_key(args.api_key))
+
+
+def get_site_url(args) -> str:
+    site = args.site or _setting("BING_SITE_URL")
+    if not site:
+        raise BingError("Site URL required. Use --site or set BING_SITE_URL.")
+    return site
+
+
+# --- Command line -----------------------------------------------------------
+
+
+def common_parser() -> argparse.ArgumentParser:
+    """Options shared by every script, accepted before or after a subcommand.
+
+    Defaults are suppressed so a subparser never overwrites a value given to the
+    main parser; `parse_args` fills in the missing ones.
+    """
+    parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--site", help="Site URL (or set BING_SITE_URL)")
+    parser.add_argument("--api-key", help="API key (or set BING_WEBMASTER_API_KEY)")
     return parser
 
 
-def get_settings(api_key: str = None):
+def parse_args(parser: argparse.ArgumentParser, **defaults):
+    args = parser.parse_args()
+    for name, value in {"site": None, "api_key": None, **defaults}.items():
+        if not hasattr(args, name):
+            setattr(args, name, value)
+    return args
+
+
+def positive_int(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
+def run(main) -> None:
+    """Run a script's main(), turning expected failures into a clean exit 1."""
+    try:
+        sys.exit(main() or 0)
+    except (BingError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+# --- Data -------------------------------------------------------------------
+
+
+def within_days(rows: list[dict], days: int | None) -> list[dict]:
+    """Keep rows dated within the last `days` days; all rows when days is None."""
+    if days is None:
+        return rows
+    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    return [row for row in rows if (row.get("Date") or "") >= cutoff]
+
+
+def aggregate_stats(rows: list[dict], label: str) -> list[dict]:
+    """Collapse the per-date rows of GetQueryStats / GetPageStats.
+
+    Both methods return one row per item per week, with the query or page URL in
+    `Query`. `position` is the impression-weighted AvgImpressionPosition and
+    `click_position` the click-weighted AvgClickPosition; -1 means no data.
     """
-    Get Settings object for Bing Webmaster Tools client.
+    totals: dict[str, dict] = {}
+    for row in rows:
+        item = totals.setdefault(
+            row["Query"], {"clicks": 0, "impressions": 0, "pos": [0, 0], "cpos": [0, 0]}
+        )
+        clicks, impressions = row.get("Clicks") or 0, row.get("Impressions") or 0
+        item["clicks"] += clicks
+        item["impressions"] += impressions
+        for field, key, weight in (
+            ("AvgImpressionPosition", "pos", impressions),
+            ("AvgClickPosition", "cpos", clicks),
+        ):
+            value = row.get(field)
+            if value is not None and value > 0 and weight:
+                item[key][0] += value * weight
+                item[key][1] += weight
 
-    Args:
-        api_key: Optional API key (loads from env if not provided)
+    def mean(pair):
+        return round(pair[0] / pair[1], 1) if pair[1] else None
 
-    Returns:
-        Settings instance
-    """
-    from bing_webmaster_tools.config import Settings
-
-    key = load_api_key(api_key)
-    return Settings(api_key=key)
-
-
-def get_date_range(days: int) -> tuple[datetime, datetime]:
-    """
-    Get date range for queries.
-
-    Args:
-        days: Number of days to look back (positive number)
-
-    Returns:
-        Tuple of (start_date, end_date) as datetime objects
-    """
-    end_date = datetime.now() - timedelta(days=2)  # Data has 2-day delay
-    start_date = end_date - timedelta(days=days)
-    return start_date, end_date
+    return [
+        {
+            label: name,
+            "clicks": item["clicks"],
+            "impressions": item["impressions"],
+            "ctr": item["clicks"] / item["impressions"] if item["impressions"] else 0,
+            "position": mean(item["pos"]),
+            "click_position": mean(item["cpos"]),
+        }
+        for name, item in totals.items()
+    ]
 
 
-def format_date(dt: datetime) -> str:
-    """Format datetime for API requests (YYYY-MM-DD)."""
-    return dt.strftime('%Y-%m-%d')
+def totals_of(rows: list[dict]) -> dict:
+    """Clicks, impressions and CTR over a list of rows from either naming style."""
+    clicks = sum(r.get("Clicks", r.get("clicks", 0)) for r in rows)
+    impressions = sum(r.get("Impressions", r.get("impressions", 0)) for r in rows)
+    return {
+        "clicks": clicks,
+        "impressions": impressions,
+        "ctr": clicks / impressions if impressions else 0,
+    }
+
+
+def low_ctr(rows: list[dict]) -> list[dict]:
+    """Page 1-2 rows with over 100 impressions and under 2% CTR."""
+    found = [
+        r for r in rows if r["impressions"] > 100 and r["ctr"] < 0.02 and (r["position"] or 99) < 20
+    ]
+    return sorted(found, key=lambda r: r["impressions"], reverse=True)
+
+
+def quick_wins(rows: list[dict]) -> list[dict]:
+    """Rows just off page 1 (position 11-20) with more than 50 impressions."""
+    found = [r for r in rows if 10 < (r["position"] or 0) <= 20 and r["impressions"] > 50]
+    return sorted(found, key=lambda r: r["position"])
+
+
+def get_quota(client: BingClient, site: str) -> dict:
+    """Remaining URL submissions: {"DailyQuota": n, "MonthlyQuota": n}."""
+    return client.get("GetUrlSubmissionQuota", siteUrl=site)
 
 
 def calculate_performance_score(
-    clicks: int,
-    impressions: int,
-    ctr: float,
-    position: float
+    clicks: int, impressions: int, ctr: float, position: float | None
 ) -> float:
     """
-    Calculate a performance score (0-100) for a page or keyword.
+    Performance score (0-100), the same algorithm as the GSC skill.
 
-    Same algorithm as GSC skill for consistency.
-
-    Components:
-    - Click volume (30%): Log-scaled clicks
-    - Impression volume (20%): Log-scaled impressions
-    - CTR performance (25%): Compared to benchmark
-    - Position (25%): Inverse position score
-
-    Args:
-        clicks: Number of clicks
-        impressions: Number of impressions
-        ctr: Click-through rate (0-1)
-        position: Average position (1-100+)
-
-    Returns:
-        Performance score (0-100)
+    Clicks 30% (log), impressions 20% (log), CTR 25% (3% is the benchmark),
+    position 25%.
     """
-    import math
-
-    # Click score (30%) - log scaled, max around 1000 clicks/day
     click_score = min(30, (math.log10(clicks + 1) / 3) * 30) if clicks > 0 else 0
-
-    # Impression score (20%) - log scaled, max around 10000 impressions/day
     impression_score = min(20, (math.log10(impressions + 1) / 4) * 20) if impressions > 0 else 0
+    ctr_score = min(25, (ctr / 0.03) * 12.5) if ctr > 0 else 0
 
-    # CTR score (25%) - benchmark is ~3% for good CTR
-    ctr_benchmark = 0.03
-    ctr_score = min(25, (ctr / ctr_benchmark) * 12.5) if ctr > 0 else 0
-
-    # Position score (25%) - position 1 = 25, position 10 = 12.5, position 20+ = low
-    if position <= 0:
+    if not position or position <= 0:
         position_score = 0
     elif position <= 10:
         position_score = 25 - ((position - 1) * 1.4)
@@ -185,117 +268,69 @@ def calculate_performance_score(
 
 
 def categorize_tier(score: float) -> str:
-    """
-    Categorize a performance score into tiers.
-
-    Args:
-        score: Performance score (0-100)
-
-    Returns:
-        Tier name string
-    """
+    """Tier name for a performance score."""
     if score >= 70:
         return "⭐ Star Performer"
-    elif score >= 50:
+    if score >= 50:
         return "✓ Solid Performer"
-    elif score >= 25:
+    if score >= 25:
         return "↗ Developing"
-    else:
-        return "○ Low Traffic"
+    return "○ Low Traffic"
+
+
+# --- Output -----------------------------------------------------------------
+
+
+def print_json(data) -> None:
+    print(json.dumps(data, indent=2))
+
+
+def write_csv(rows: list[dict], path, columns: list[str]) -> None:
+    """Write rows as CSV. The header is written even when there are no rows."""
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Wrote {len(rows)} rows to {path}")
 
 
 def format_number(n: int) -> str:
-    """Format number with thousands separator."""
     return f"{n:,}"
 
 
 def format_percentage(p: float) -> str:
-    """Format percentage with 1 decimal place."""
     return f"{p * 100:.1f}%"
 
 
-def format_position(p: float) -> str:
-    """Format position with 1 decimal place."""
-    return f"{p:.1f}"
+def format_position(p: float | None) -> str:
+    return "-" if p is None else f"{p:.1f}"
 
 
 def truncate_url(url: str, max_length: int = 60) -> str:
-    """Truncate URL for display, keeping domain and end."""
+    """Truncate a URL for display, keeping the domain and the end."""
     if len(url) <= max_length:
         return url
-
-    # Keep protocol and domain
-    if '://' in url:
-        protocol_end = url.index('://') + 3
-        domain_end = url.find('/', protocol_end)
-        if domain_end == -1:
-            domain_end = len(url)
-        domain = url[:domain_end]
-    else:
-        domain = ''
-
-    # Calculate remaining space
-    remaining = max_length - len(domain) - 3  # 3 for "..."
-
+    parts = urllib.parse.urlsplit(url)
+    domain = f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
+    remaining = max_length - len(domain) - 3
     if remaining <= 0:
-        return url[:max_length-3] + "..."
-
-    # Show end of path
-    path = url[len(domain):]
-    if len(path) <= remaining:
-        return url
-
-    return domain + "..." + path[-remaining:]
+        return url[: max_length - 3] + "..."
+    return domain + "..." + url[-remaining:]
 
 
-def print_table(
-    headers: List[str],
-    rows: List[List[Any]],
-    alignments: Optional[List[str]] = None
-) -> None:
-    """
-    Print a formatted table to stdout.
-
-    Args:
-        headers: List of column headers
-        rows: List of row data (each row is a list)
-        alignments: List of alignments ('l', 'r', 'c') for each column
-    """
+def print_table(headers: list[str], rows: list[list], alignments: list[str] | None = None) -> None:
+    """Print a table; alignments are 'l', 'r' or 'c' per column."""
     if not rows:
         print("No data to display.")
         return
+    alignments = alignments or ["l"] + ["r"] * (len(headers) - 1)
+    widths = [max(len(str(x)) for x in column) for column in zip(headers, *rows)]
+    justify = {"l": str.ljust, "r": str.rjust, "c": str.center}
 
-    # Calculate column widths
-    widths = [len(str(h)) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            widths[i] = max(widths[i], len(str(cell)))
+    def line(cells):
+        return " | ".join(justify[a](str(c), w) for c, w, a in zip(cells, widths, alignments))
 
-    # Default alignments (left for first, right for numbers)
-    if alignments is None:
-        alignments = ['l'] + ['r'] * (len(headers) - 1)
-
-    # Print header
-    header_row = []
-    for i, (h, w) in enumerate(zip(headers, widths)):
-        if alignments[i] == 'r':
-            header_row.append(str(h).rjust(w))
-        elif alignments[i] == 'c':
-            header_row.append(str(h).center(w))
-        else:
-            header_row.append(str(h).ljust(w))
-    print(" | ".join(header_row))
+    print(line(headers))
     print("-" * (sum(widths) + 3 * (len(headers) - 1)))
-
-    # Print rows
     for row in rows:
-        formatted_row = []
-        for i, (cell, w) in enumerate(zip(row, widths)):
-            cell_str = str(cell)
-            if alignments[i] == 'r':
-                formatted_row.append(cell_str.rjust(w))
-            elif alignments[i] == 'c':
-                formatted_row.append(cell_str.center(w))
-            else:
-                formatted_row.append(cell_str.ljust(w))
-        print(" | ".join(formatted_row))
+        print(line(row))

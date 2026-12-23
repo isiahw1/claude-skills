@@ -17,13 +17,7 @@ All requests require API key in query string:
 
 ## Rate Limits
 
-| Limit Type | Value |
-|------------|-------|
-| Default | 10 calls/second |
-| Burst | Up to 100 calls/second briefly |
-| URL Submission | Daily quota per site |
-
-The `bing-webmaster-tools` package handles rate limiting automatically with retry.
+URL submission has a daily and monthly quota per site. Responses wrap the result in `{"d": ...}`, and dates are `/Date(milliseconds-offset)/` strings; the examples below show the values after `scripts/utils.py` has unwrapped them.
 
 ## Endpoints
 
@@ -40,8 +34,10 @@ GET /GetUserSites
 ```json
 [
   {
-    "Url": "https://example.com",
-    "AuthenticatedUser": "user@example.com"
+    "Url": "https://example.com/",
+    "IsVerified": true,
+    "AuthenticationCode": "...",
+    "DnsVerificationCode": "..."
   }
 ]
 ```
@@ -74,7 +70,7 @@ GET /GetRankAndTrafficStats?siteUrl=https://example.com
 ```
 
 #### Get Query Stats
-Keyword-level performance.
+Keyword-level performance: one row per keyword per week. Positions are -1 when there is no data.
 
 ```
 GET /GetQueryStats?siteUrl=https://example.com
@@ -88,27 +84,17 @@ GET /GetQueryStats?siteUrl=https://example.com
     "Date": "2024-01-15",
     "Clicks": 100,
     "Impressions": 5000,
-    "AvgClickPosition": 8.2
+    "AvgClickPosition": 8,
+    "AvgImpressionPosition": 9
   }
 ]
 ```
 
 #### Get Page Stats
-Page-level performance.
+Page-level performance. Same shape as Get Query Stats, with the page URL in `Query`.
 
 ```
 GET /GetPageStats?siteUrl=https://example.com
-```
-
-**Response:**
-```json
-[
-  {
-    "Page": "https://example.com/page",
-    "Clicks": 500,
-    "Impressions": 10000
-  }
-]
 ```
 
 ### URL Submission
@@ -145,23 +131,23 @@ Check remaining submission quota.
 GET /GetUrlSubmissionQuota?siteUrl=https://example.com
 ```
 
-**Response:**
+**Response** (submissions remaining):
 ```json
 {
-  "DailyQuota": 10000,
-  "MonthlyQuota": 500000,
-  "DailyUsed": 150,
-  "MonthlyUsed": 3000
+  "DailyQuota": 100,
+  "MonthlyQuota": 3000
 }
 ```
 
 ### Sitemaps
 
-#### Get Sitemaps
+Bing calls sitemaps "feeds".
+
+#### Get Feeds
 List all submitted sitemaps.
 
 ```
-GET /GetSitemaps?siteUrl=https://example.com
+GET /GetFeeds?siteUrl=https://example.com
 ```
 
 **Response:**
@@ -169,41 +155,43 @@ GET /GetSitemaps?siteUrl=https://example.com
 [
   {
     "Url": "https://example.com/sitemap.xml",
-    "LastSubmitted": "2024-01-15T10:30:00Z",
-    "LastCrawled": "2024-01-16T08:00:00Z",
-    "SubmittedCount": 500,
-    "Errors": 0,
-    "Warnings": 0
+    "Type": "Sitemap",
+    "Status": "Success",
+    "Submitted": "2024-01-15",
+    "LastCrawled": "2024-01-16",
+    "UrlCount": 500,
+    "FileSize": 20480,
+    "Compressed": false
   }
 ]
 ```
 
-#### Submit Sitemap
+#### Submit Feed
 Submit a new sitemap.
 
 ```
-POST /SubmitSitemap
+POST /SubmitFeed
 Body: {
   "siteUrl": "https://example.com",
-  "feedpath": "https://example.com/sitemap.xml"
+  "feedUrl": "https://example.com/sitemap.xml"
 }
 ```
 
-#### Delete Sitemap
+#### Remove Feed
 Remove a sitemap.
 
 ```
-DELETE /DeleteSitemap
+POST /RemoveFeed
 Body: {
   "siteUrl": "https://example.com",
-  "feedpath": "https://example.com/old-sitemap.xml"
+  "feedUrl": "https://example.com/old-sitemap.xml"
 }
 ```
 
 ### Crawl Information
 
 #### Get Crawl Stats
-Crawl activity statistics.
+Daily crawl activity. `InIndex` and `InLinks` are running totals.
 
 ```
 GET /GetCrawlStats?siteUrl=https://example.com
@@ -214,10 +202,29 @@ GET /GetCrawlStats?siteUrl=https://example.com
 [
   {
     "Date": "2024-01-15",
-    "PagesCrawled": 1500,
+    "CrawledPages": 1500,
     "CrawlErrors": 5,
-    "AvgDownloadTime": 250
+    "Code2xx": 1480,
+    "Code4xx": 5,
+    "Code5xx": 0,
+    "BlockedByRobotsTxt": 0,
+    "InIndex": 900,
+    "InLinks": 40
   }
+]
+```
+
+#### Get Crawl Issues
+URLs with crawl problems. `Issues` is a bit field (see `ISSUE_FLAGS` in `scripts/crawl_stats.py`).
+
+```
+GET /GetCrawlIssues?siteUrl=https://example.com
+```
+
+**Response:**
+```json
+[
+  { "Url": "https://example.com/gone", "HttpCode": 404, "Issues": 4, "InLinks": 2 }
 ]
 ```
 
@@ -231,55 +238,33 @@ GET /GetUrlInfo?siteUrl=https://example.com&url=https://example.com/page
 ### Backlinks (Link Analysis)
 
 #### Get Link Counts
-Backlink counts overview.
+Pages with inbound links. `page` is zero-based.
 
 ```
-GET /GetLinkCounts?siteUrl=https://example.com
+GET /GetLinkCounts?siteUrl=https://example.com&page=0
 ```
 
 **Response:**
 ```json
 {
-  "AllInboundCount": 15000,
-  "IndexInboundCount": 12000,
-  "LinkingDomains": 350
+  "Links": [{ "Url": "https://example.com/linked-page", "Count": 12 }],
+  "TotalPages": 1
 }
 ```
 
-#### Get Inbound Links
-Detailed backlink list.
+#### Get URL Links
+Inbound links to one page.
 
 ```
-GET /GetInboundLinks?siteUrl=https://example.com
+GET /GetUrlLinks?siteUrl=https://example.com&link=https://example.com/linked-page&page=0
 ```
 
 **Response:**
 ```json
-[
-  {
-    "SourceUrl": "https://referring-site.com/page",
-    "TargetUrl": "https://example.com/linked-page",
-    "AnchorText": "click here"
-  }
-]
-```
-
-### Content Issues
-
-#### Get Content Issues
-Pages with content problems.
-
-```
-GET /GetContentIssues?siteUrl=https://example.com
-```
-
-### Deep Links
-
-#### Get Deep Links
-Site links shown in search results.
-
-```
-GET /GetDeepLinks?siteUrl=https://example.com
+{
+  "Details": [{ "Url": "https://referring-site.com/page", "AnchorText": "click here" }],
+  "TotalPages": 1
+}
 ```
 
 ## Error Codes
@@ -301,39 +286,16 @@ GET /GetDeepLinks?siteUrl=https://example.com
 - Backlinks: Updated weekly
 - URL submission: Near real-time
 
-## Python SDK Methods
+## Python Client
 
-Using `bing-webmaster-tools` package:
+`scripts/utils.py` has a small client used by all the scripts:
 
 ```python
-from bing_webmaster_tools import BingWebmasterClient
+from utils import BingClient, load_api_key
 
-async with BingWebmasterClient(api_key="KEY") as client:
-    # Sites
-    sites = await client.sites.get_sites()
-    await client.sites.add_site("https://new-site.com")
-
-    # Traffic
-    traffic = await client.traffic.get_rank_and_traffic_stats(site_url)
-    queries = await client.traffic.get_query_stats(site_url)
-    pages = await client.traffic.get_page_stats(site_url)
-
-    # Sitemaps
-    sitemaps = await client.sitemaps.get_sitemaps(site_url)
-    await client.sitemaps.submit_sitemap(site_url, sitemap_url)
-    await client.sitemaps.delete_sitemap(site_url, sitemap_url)
-
-    # URL Submission
-    await client.submission.submit_url(site_url, url)
-    await client.submission.submit_url_batch(site_url, urls)
-    quota = await client.submission.get_url_submission_quota(site_url)
-
-    # Links
-    counts = await client.links.get_link_counts(site_url)
-    links = await client.links.get_inbound_links(site_url)
-
-    # Crawl
-    stats = await client.crawl.get_crawl_stats(site_url)
+client = BingClient(load_api_key())
+client.get("GetFeeds", siteUrl=site_url)
+client.post("SubmitFeed", siteUrl=site_url, feedUrl=sitemap_url)
 ```
 
 ## Additional Resources

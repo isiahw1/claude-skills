@@ -2,247 +2,179 @@
 """
 Bing Webmaster Tools - Top Pages Analysis
 
-Comprehensive analysis of top performing pages with scoring and categorization.
+Top pages with a performance score and tier.
 
 Usage:
-    # Full top pages report
-    uv run --with bing-webmaster-tools,python-dotenv,pandas python top_pages.py \
-        --site "https://example.com"
-
-    # Sort by performance score
-    uv run python top_pages.py \
-        --site "https://example.com" --sort-by performance_score
-
-    # Compare to previous period
-    uv run python top_pages.py \
-        --site "https://example.com" --compare-period
-
-    # Export to CSV
-    uv run python top_pages.py \
-        --site "https://example.com" --output top_pages.csv
+    uv run top_pages.py --site "https://example.com"
+    uv run top_pages.py --site "https://example.com" --sort-by performance_score
+    uv run top_pages.py --site "https://example.com" --days 28 --compare-period
+    uv run top_pages.py --site "https://example.com" --output top_pages.csv
 """
 
 import argparse
-import asyncio
-import json
-import sys
-import os
-from datetime import datetime, timedelta
-from typing import List, Dict, Optional
-
-# Add scripts directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from collections import Counter
+from datetime import date, timedelta
 
 from utils import (
-    load_api_key, get_site_url, add_common_args,
-    calculate_performance_score, categorize_tier,
-    format_number, format_percentage, format_position,
-    truncate_url, print_table
+    aggregate_stats,
+    calculate_performance_score,
+    categorize_tier,
+    common_parser,
+    format_number,
+    format_percentage,
+    format_position,
+    get_client,
+    get_site_url,
+    low_ctr,
+    parse_args,
+    positive_int,
+    print_json,
+    print_table,
+    quick_wins,
+    run,
+    totals_of,
+    truncate_url,
+    within_days,
+    write_csv,
 )
 
-
-async def get_page_stats(client, site_url: str):
-    """Get page-level statistics."""
-    try:
-        stats = await client.traffic.get_page_stats(site_url)
-        return stats
-    except Exception as e:
-        print(f"Error getting page stats: {e}")
-        return None
-
-
-def analyze_pages(stats) -> List[Dict]:
-    """Analyze pages and add performance metrics."""
-    if not stats:
-        return []
-
-    analyzed = []
-    for page in stats:
-        page_url = getattr(page, 'page', None) or getattr(page, 'url', 'Unknown')
-        clicks = getattr(page, 'clicks', 0) or 0
-        impressions = getattr(page, 'impressions', 0) or 0
-        ctr = clicks / impressions if impressions > 0 else 0
-        position = getattr(page, 'avg_click_position', 0) or getattr(page, 'position', 0) or 0
-
-        score = calculate_performance_score(clicks, impressions, ctr, position)
-        tier = categorize_tier(score)
-
-        analyzed.append({
-            'url': page_url,
-            'clicks': clicks,
-            'impressions': impressions,
-            'ctr': ctr,
-            'position': position,
-            'performance_score': score,
-            'tier': tier
-        })
-
-    return analyzed
+COLUMNS = [
+    "page",
+    "clicks",
+    "impressions",
+    "ctr",
+    "position",
+    "click_position",
+    "performance_score",
+    "tier",
+]
+CHANGE_COLUMNS = ["clicks_change", "impressions_change"]
 
 
-def print_top_pages_report(pages: List[Dict], limit: int = 20, sort_by: str = 'clicks'):
-    """Print formatted top pages report."""
-    if not pages:
-        print("\nNo page data available.")
-        return
+def analyze_pages(rows):
+    pages = aggregate_stats(rows, "page")
+    for page in pages:
+        score = calculate_performance_score(
+            page["clicks"], page["impressions"], page["ctr"], page["position"]
+        )
+        page["performance_score"] = score
+        page["tier"] = categorize_tier(score)
+    return pages
 
-    # Sort pages
-    sort_key = sort_by if sort_by in pages[0] else 'clicks'
-    reverse = True
-    if sort_by == 'position':
-        reverse = False  # Lower position is better
 
-    sorted_pages = sorted(pages, key=lambda x: x.get(sort_key, 0), reverse=reverse)[:limit]
+def add_changes(pages, rows, days):
+    """Change against the `days` before the current window."""
+    start = (date.today() - timedelta(days=days)).isoformat()
+    earlier = [r for r in within_days(rows, days * 2) if r["Date"] < start]
+    before = {p["page"]: p for p in aggregate_stats(earlier, "page")}
+    for page in pages:
+        old = before.get(page["page"], {})
+        for field in ("clicks", "impressions"):
+            page[f"{field}_change"] = page[field] - old.get(field, 0)
 
-    # Summary statistics
-    total_clicks = sum(p['clicks'] for p in pages)
-    total_impressions = sum(p['impressions'] for p in pages)
-    avg_ctr = total_clicks / total_impressions if total_impressions > 0 else 0
-    avg_position = sum(p['position'] for p in pages) / len(pages) if pages else 0
 
-    print(f"\n📊 Top Pages Summary")
+def sort_pages(pages, sort_by):
+    if sort_by == "position":  # lower is better; unknown goes last
+        return sorted(pages, key=lambda p: p["position"] or float("inf"))
+    return sorted(pages, key=lambda p: (p[sort_by], p["impressions"]), reverse=True)
+
+
+def print_report(pages, limit, sort_by, compare):
+    totals = totals_of(pages)
+    print("\n📊 Top Pages Summary")
     print("=" * 70)
     print(f"  Total Pages: {len(pages)}")
-    print(f"  Total Clicks: {format_number(total_clicks)}")
-    print(f"  Total Impressions: {format_number(total_impressions)}")
-    print(f"  Average CTR: {format_percentage(avg_ctr)}")
-    print(f"  Average Position: {format_position(avg_position)}")
+    print(f"  Total Clicks: {format_number(totals['clicks'])}")
+    print(f"  Total Impressions: {format_number(totals['impressions'])}")
+    print(f"  Average CTR: {format_percentage(totals['ctr'])}")
 
-    # Tier breakdown
-    tier_counts = {}
-    for p in pages:
-        tier = p['tier']
-        tier_counts[tier] = tier_counts.get(tier, 0) + 1
+    print("\n  📈 Performance Tiers:")
+    for tier, count in Counter(p["tier"] for p in pages).most_common():
+        print(f"     {tier}: {count} ({count / len(pages) * 100:.1f}%)")
 
-    print(f"\n  📈 Performance Tiers:")
-    for tier, count in sorted(tier_counts.items(), key=lambda x: x[1], reverse=True):
-        pct = count / len(pages) * 100
-        print(f"     {tier}: {count} ({pct:.1f}%)")
-
-    # Top pages table
     print(f"\n📄 Top {limit} Pages (sorted by {sort_by})")
     print("-" * 70)
-
     headers = ["Page", "Score", "Tier", "Clicks", "Impr", "CTR", "Pos"]
+    if compare:
+        headers += ["Clicks Δ", "Impr Δ"]
     rows = []
-
-    for p in sorted_pages:
-        rows.append([
-            truncate_url(p['url'], 35),
+    for p in sort_pages(pages, sort_by)[:limit]:
+        row = [
+            truncate_url(p["page"], 45),
             f"{p['performance_score']:.1f}",
-            p['tier'].split(' ')[0],  # Just the emoji
-            format_number(p['clicks']),
-            format_number(p['impressions']),
-            format_percentage(p['ctr']),
-            format_position(p['position'])
-        ])
-
-    print_table(headers, rows, ['l', 'r', 'c', 'r', 'r', 'r', 'r'])
-
-
-async def export_to_csv(pages: List[Dict], output_path: str):
-    """Export pages data to CSV."""
-    try:
-        import pandas as pd
-
-        df = pd.DataFrame(pages)
-        df.to_csv(output_path, index=False)
-        print(f"\n✅ Data exported to {output_path}")
-        print(f"   Rows: {len(df)}")
-
-    except ImportError:
-        print("\n❌ pandas required for CSV export. Install with: pip install pandas")
-    except Exception as e:
-        print(f"\n❌ Error exporting: {e}")
+            p["tier"].split(" ")[0],
+            format_number(p["clicks"]),
+            format_number(p["impressions"]),
+            format_percentage(p["ctr"]),
+            format_position(p["position"]),
+        ]
+        if compare:
+            row += [f"{p[c]:+,}" for c in CHANGE_COLUMNS]
+        rows.append(row)
+    print_table(headers, rows, ["l", "r", "c"] + ["r"] * (len(headers) - 3))
 
 
-async def main_async(args):
-    """Main async function."""
-    from bing_webmaster_tools import BingWebmasterClient
-
-    api_key = load_api_key(args.api_key)
-    site_url = get_site_url(args.site)
-
-    if not site_url:
-        print("❌ Site URL required. Use --site or set BING_SITE_URL env var.")
-        return
-
-    print(f"\n🏆 Bing Top Pages Analysis - {site_url}")
-    print("=" * 70)
-
-    async with BingWebmasterClient(api_key=api_key) as client:
-        stats = await get_page_stats(client, site_url)
-
-        if not stats:
-            print("\nNo page data available.")
-            return
-
-        pages = analyze_pages(stats)
-
-        if args.output:
-            await export_to_csv(pages, args.output)
-        elif args.json:
-            print(json.dumps(pages, indent=2, default=str))
-        else:
-            print_top_pages_report(pages, args.limit, args.sort_by)
-
-            # Show optimization opportunities
-            if not args.no_tips:
-                print(f"\n💡 Optimization Opportunities:")
-
-                # Low CTR, high impressions
-                low_ctr = [p for p in pages if p['impressions'] > 100 and p['ctr'] < 0.02]
-                if low_ctr:
-                    print(f"\n  🎯 Low CTR Pages (high impressions, CTR < 2%):")
-                    for p in sorted(low_ctr, key=lambda x: x['impressions'], reverse=True)[:3]:
-                        print(f"     - {truncate_url(p['url'], 50)}")
-                        print(f"       {format_number(p['impressions'])} impr, {format_percentage(p['ctr'])} CTR")
-
-                # Position 11-20 (quick wins)
-                quick_wins = [p for p in pages if 10 < p['position'] <= 20 and p['impressions'] > 50]
-                if quick_wins:
-                    print(f"\n  ⚡ Quick Win Potential (position 11-20):")
-                    for p in sorted(quick_wins, key=lambda x: x['impressions'], reverse=True)[:3]:
-                        print(f"     - {truncate_url(p['url'], 50)}")
-                        print(f"       Position {format_position(p['position'])}, {format_number(p['impressions'])} impr")
+def print_tips(pages):
+    for title, found in (
+        ("🎯 Low CTR Pages (CTR < 2%)", low_ctr(pages)),
+        ("⚡ Quick Win Potential (position 11-20)", quick_wins(pages)),
+    ):
+        if not found:
+            continue
+        print(f"\n  {title}:")
+        for p in found[:3]:
+            print(f"     - {truncate_url(p['page'], 60)}")
+            print(
+                f"       {format_number(p['impressions'])} impr, "
+                f"{format_percentage(p['ctr'])} CTR, position {format_position(p['position'])}"
+            )
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Bing Webmaster Tools - Top Pages Analysis'
+        description="Bing Webmaster Tools - Top Pages Analysis", parents=[common_parser()]
     )
-    add_common_args(parser)
+    parser.add_argument("--days", type=positive_int, help="Days back (default: all available)")
+    parser.add_argument("--limit", type=positive_int, default=20, help="Pages to show")
+    parser.add_argument(
+        "--sort-by",
+        choices=["clicks", "impressions", "ctr", "position", "performance_score"],
+        default="clicks",
+    )
+    parser.add_argument(
+        "--compare-period",
+        action="store_true",
+        help="Compare with the period before (of --days, default 28)",
+    )
+    parser.add_argument("--output", "-o", help="Export to CSV file")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument("--no-tips", action="store_true", help="Hide optimization tips")
+    args = parse_args(parser)
+    site = get_site_url(args)
+    days = args.days or (28 if args.compare_period else None)
 
-    parser.add_argument(
-        '--limit', type=int, default=20,
-        help='Number of pages to show (default: 20)'
-    )
-    parser.add_argument(
-        '--sort-by',
-        choices=['clicks', 'impressions', 'ctr', 'position', 'performance_score'],
-        default='clicks',
-        help='Sort criteria (default: clicks)'
-    )
-    parser.add_argument(
-        '--compare-period', action='store_true',
-        help='Compare to previous period (not yet implemented)'
-    )
-    parser.add_argument(
-        '--output', '-o',
-        help='Export to CSV file'
-    )
-    parser.add_argument(
-        '--json', action='store_true',
-        help='Output raw JSON data'
-    )
-    parser.add_argument(
-        '--no-tips', action='store_true',
-        help='Hide optimization tips'
-    )
+    raw = get_client(args).get("GetPageStats", siteUrl=site)
+    pages = analyze_pages(within_days(raw, days))
+    if args.compare_period:
+        add_changes(pages, raw, days)
 
-    args = parser.parse_args()
-    asyncio.run(main_async(args))
+    columns = COLUMNS + (CHANGE_COLUMNS if args.compare_period else [])
+    if args.output:
+        write_csv(sort_pages(pages, args.sort_by), args.output, columns)
+        return
+    if args.json:
+        print_json(sort_pages(pages, args.sort_by))
+        return
+
+    print(f"\n🏆 Bing Top Pages Analysis - {site}")
+    print(f"   Period: {f'last {days} days' if days else 'all available data'}")
+    if not pages:
+        print("\nNo page data in this period.")
+        return
+    print_report(pages, args.limit, args.sort_by, args.compare_period)
+    if not args.no_tips:
+        print_tips(pages)
 
 
 if __name__ == "__main__":
-    main()
+    run(main)
